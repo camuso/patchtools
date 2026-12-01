@@ -378,6 +378,7 @@ def acknack_menu(cfg: Config, conflict_count: int = 0) -> Optional[str]:
 
             with_comment = (choice == "A")
             if not cfg.ask_commit or confirm_key(f"  Approve MR {mr_num}?"):
+                from .mr import is_approve_informational
                 ok, err = mr_approve(mr_num, with_comment=with_comment)
                 if ok:
                     action = "Approved with comment" if with_comment else "Approved"
@@ -387,6 +388,8 @@ def acknack_menu(cfg: Config, conflict_count: int = 0) -> Optional[str]:
                     cfg.save()
                     update_history(mr_num, action, patch_count, conflict_count)
                     console.print(f"[green]MR {mr_num} approved.[/green]")
+                elif is_approve_informational(err):
+                    console.print(f"[yellow]{err}[/yellow]")
                 else:
                     console.print(f"[bold red]Approve failed: {err}[/bold red]")
         elif choice == "b":

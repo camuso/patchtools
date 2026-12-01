@@ -202,6 +202,7 @@ def mr_approve_cmd(mr_number, comment):
 
     cfg = _load_config()
     if not cfg.ask_commit or confirm(f"Approve MR {mr_number}?"):
+        from .mr import is_approve_informational
         ok, err = mr_approve(mr_number, with_comment=comment)
         if ok:
             cfg.set("b_acked", True)
@@ -209,6 +210,8 @@ def mr_approve_cmd(mr_number, comment):
             cfg.set("b_reviewed", True)
             cfg.save()
             console.print(f"[green]MR {mr_number} approved.[/green]")
+        elif is_approve_informational(err):
+            console.print(f"[yellow]{err}[/yellow]")
         else:
             console.print(f"[bold red]Approve failed: {err}[/bold red]")
 
