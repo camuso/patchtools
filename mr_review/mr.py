@@ -117,6 +117,20 @@ def _edit_text(prompt_header: str = "") -> Optional[str]:
             pass
 
 
+def _https_repo_url(project: str) -> Optional[str]:
+    """Build an HTTPS remote URL with oauth2 token for GitLab fetch."""
+    token = gitlab_api.get_token()
+    if not token or not project:
+        return None
+    host = (
+        gitlab_api.get_host()
+        .rstrip("/")
+        .replace("https://", "")
+        .replace("http://", "")
+    )
+    return f"https://oauth2:{token}@{host}/{project}.git"
+
+
 def _fetch_mr_ref(mr_iid: int, origin: str) -> bool:
     """Fetch the MR head ref so its commits are available locally.
 
@@ -129,15 +143,61 @@ def _fetch_mr_ref(mr_iid: int, origin: str) -> bool:
     if r.returncode == 0:
         return True
 
-    # SSH/remote failed — try HTTPS with PRIVATE-TOKEN as oauth2 password
     project = _get_project_path(origin)
-    token = gitlab_api.get_token()
-    if not project or not token:
+    url = _https_repo_url(project) if project else None
+    if not url:
         return False
-    host = gitlab_api.get_host().rstrip("/").replace("https://", "").replace("http://", "")
-    url = f"https://oauth2:{token}@{host}/{project}.git"
     r = run_git("fetch", url, ref, check=False)
     return r.returncode == 0
+
+
+def _ensure_commit_local(sha: str, project: str) -> bool:
+    """Ensure *sha* exists as a local commit object, fetching if needed."""
+    r = run_git("cat-file", "-t", sha, check=False)
+    if r.returncode == 0 and r.stdout.strip() == "commit":
+        return True
+    url = _https_repo_url(project)
+    if not url:
+        return False
+    r = run_git("fetch", "--no-tags", url, sha, check=False)
+    if r.returncode != 0:
+        return False
+    r = run_git("cat-file", "-t", sha, check=False)
+    return r.returncode == 0 and r.stdout.strip() == "commit"
+
+
+def _download_mr_patches_via_git(
+    project: str, iid: int,
+) -> dict[str, str]:
+    """Build MR patches with ``git format-patch`` (oldest-first).
+
+    Prefers real format-patch output (index lines, file stats, etc.) over
+    reconstructing diffs from the REST API.  Fetches missing commit
+    objects over HTTPS when necessary.
+    """
+    commits = gitlab_api.get_mr_commits(project, iid)
+    if not commits:
+        return {}
+
+    commits = list(reversed(commits))  # oldest-first
+    _fetch_mr_ref(iid, _get_origin())
+
+    patches: dict[str, str] = {}
+    for commit in commits:
+        sha = commit["id"]
+        if not _ensure_commit_local(sha, project):
+            return {}
+        r = run_git(
+            "format-patch", "-1", "-k", "--stdout", sha,
+            check=False,
+        )
+        if r.returncode != 0 or not r.stdout.strip():
+            return {}
+        text = r.stdout
+        if not text.endswith("\n"):
+            text += "\n"
+        patches[sha] = text
+    return patches
 
 
 def _parse_dependency(mrcomments: Optional[str]) -> Optional[str]:
@@ -446,25 +506,33 @@ def mr_extract_patches(
         console.print("[bold red]Cannot determine GitLab project path.[/bold red]")
         return False
 
-    # Always download patch files via the GitLab REST API (not the web
-    # UI .patch URL — Cloudflare often challenges that with a 403).
+    # Prefer git format-patch (real index lines / stats).  Fall back to
+    # reconstructing diffs from the REST API — never the web UI .patch
+    # URL, which Cloudflare often challenges with a 403.
+    iid = int(mr_number)
+    series: dict[str, str] = {}
     with Progress(
         SpinnerColumn(),
         TextColumn(
             "[bold cyan]Downloading MR !{task.description} "
-            "patches from GitLab API...[/bold cyan]"
+            "patches...[/bold cyan]"
         ),
         console=console, transient=True,
     ) as progress:
         progress.add_task(mr_number, total=None)
         try:
-            series = gitlab_api.download_mr_patches(project, int(mr_number))
-        except GitLabAPIError as exc:
-            console.print(
-                f"[bold red]Failed to download patches for "
-                f"MR !{mr_number}: {exc}[/bold red]"
-            )
-            return False
+            series = _download_mr_patches_via_git(project, iid)
+        except GitLabAPIError:
+            series = {}
+        if not series:
+            try:
+                series = gitlab_api.download_mr_patches(project, iid)
+            except GitLabAPIError as exc:
+                console.print(
+                    f"[bold red]Failed to download patches for "
+                    f"MR !{mr_number}: {exc}[/bold red]"
+                )
+                return False
 
     if not series:
         console.print(
@@ -474,7 +542,7 @@ def mr_extract_patches(
         )
         return False
 
-    # download_mr_patches returns oldest-first
+    # Both download paths return oldest-first
     ordered = list(series.items())
     bp_commits_file.write_text("\n".join(sha for sha, _ in ordered) + "\n")
 
@@ -516,6 +584,86 @@ def mr_extract_patches(
 # Approve / unapprove (API-based)
 # -------------------------------------------------------------------
 
+def _format_merged_at(iso_date: str) -> str:
+    """Shorten a GitLab ISO timestamp for error messages."""
+    if not iso_date:
+        return "unknown date"
+    # 2026-11-12T20:44:13.924Z → 2026-11-12
+    return iso_date.replace("Z", "").split("T")[0]
+
+
+def _approve_failure_detail(project: str, iid: int, mr_number: str) -> str:
+    """Explain why an approve call failed (merged, already approved, etc.)."""
+    me = gitlab_api.get_user()
+
+    try:
+        mr = gitlab_api.get_mr(project, iid)
+    except GitLabAPIError:
+        mr = {}
+
+    state = (mr.get("state") or "").lower()
+    if state == "merged":
+        merger = (mr.get("merged_by") or mr.get("merge_user") or {})
+        by = merger.get("username") or "unknown"
+        when = _format_merged_at(mr.get("merged_at") or "")
+        msg = f"MR !{mr_number} is already merged (by {by} on {when})."
+        try:
+            approvals = gitlab_api.get_mr_approvals(project, iid)
+            names = [
+                u.get("user", {}).get("username", "")
+                for u in approvals.get("approved_by", [])
+                if u.get("user", {}).get("username")
+            ]
+            if names:
+                msg += f" Approvals: {', '.join(names)}."
+        except GitLabAPIError:
+            pass
+        return msg
+
+    if state == "closed":
+        return f"MR !{mr_number} is closed; it cannot be approved."
+
+    try:
+        approvals = gitlab_api.get_mr_approvals(project, iid)
+    except GitLabAPIError as exc:
+        return str(exc)
+
+    approved_by = [
+        u.get("user", {}).get("username", "")
+        for u in approvals.get("approved_by", [])
+    ]
+    if me and (approvals.get("user_has_approved") or me in approved_by):
+        return f"MR !{mr_number} is already approved by you ({me})."
+
+    if approvals.get("user_can_approve") is False:
+        return (
+            f"Permission denied: your token may lack approval rights "
+            f"for MR !{mr_number}."
+        )
+
+    return (
+        f"Permission denied: your token may lack approval rights "
+        f"for MR !{mr_number}."
+    )
+
+
+def is_approve_informational(message: str) -> bool:
+    """True when approve was refused for an expected MR state.
+
+    Merged, closed, and already-approved are not hard failures — callers
+    should show them as notices, not as ``Approve failed``.
+    """
+    text = (message or "").lower()
+    return any(
+        phrase in text
+        for phrase in (
+            "already merged",
+            "already approved",
+            "is closed",
+        )
+    )
+
+
 def mr_approve(mr_number: str, with_comment: bool = False) -> tuple[bool, str]:
     """Approve a merge request.
 
@@ -528,26 +676,21 @@ def mr_approve(mr_number: str, with_comment: bool = False) -> tuple[bool, str]:
 
     iid = int(mr_number)
 
+    # Fail fast with a clear message when the MR is not open
+    try:
+        mr = gitlab_api.get_mr(project, iid)
+        state = (mr.get("state") or "").lower()
+        if state in ("merged", "closed"):
+            return False, _approve_failure_detail(project, iid, mr_number)
+    except GitLabAPIError:
+        pass
+
     try:
         gitlab_api.approve_mr(project, iid)
     except GitLabAPIError as exc:
-        if exc.status in (401, 409):
-            # Distinguish "already approved" from a real auth problem
+        if exc.status in (401, 403, 405, 409):
             try:
-                approvals = gitlab_api.get_mr_approvals(project, iid)
-                me = gitlab_api.get_user()
-                approved_by = [
-                    u.get("user", {}).get("username", "")
-                    for u in approvals.get("approved_by", [])
-                ]
-                if me and me in approved_by:
-                    return False, (
-                        f"MR !{mr_number} is already approved by you ({me})."
-                    )
-                return False, (
-                    f"Permission denied: your token may lack approval rights "
-                    f"for MR !{mr_number}."
-                )
+                return False, _approve_failure_detail(project, iid, mr_number)
             except GitLabAPIError:
                 pass
         return False, str(exc)

@@ -258,26 +258,40 @@ def _format_patch_date(iso_date: str) -> str:
 
 
 def _diffs_to_patch_body(diffs: list[dict]) -> str:
-    """Turn GitLab compare/diff objects into a unified-diff body."""
+    """Turn GitLab compare/diff objects into a unified-diff body.
+
+    Emits ``index`` / mode headers in the same shape as
+    ``git format-patch``.  Blob SHAs are not available from the diffs
+    API, so placeholder zeros are used; prefer ``git format-patch`` via
+    :func:`mr_review.mr._download_mr_patches_via_git` when possible.
+    """
     parts: list[str] = []
     for d in diffs:
         old = d.get("old_path") or d.get("new_path") or "unknown"
         new = d.get("new_path") or old
+        a_mode = d.get("a_mode") or "100644"
+        b_mode = d.get("b_mode") or "100644"
         parts.append(f"diff --git a/{old} b/{new}\n")
         if d.get("new_file"):
-            mode = d.get("b_mode") or "100644"
-            parts.append(f"new file mode {mode}\n")
+            parts.append(f"new file mode {b_mode}\n")
+            parts.append("index 000000000000..000000000000\n")
             parts.append("--- /dev/null\n")
             parts.append(f"+++ b/{new}\n")
         elif d.get("deleted_file"):
-            mode = d.get("a_mode") or "100644"
-            parts.append(f"deleted file mode {mode}\n")
+            parts.append(f"deleted file mode {a_mode}\n")
+            parts.append("index 000000000000..000000000000\n")
             parts.append(f"--- a/{old}\n")
             parts.append("+++ /dev/null\n")
         else:
             if d.get("renamed_file"):
                 parts.append(f"rename from {old}\n")
                 parts.append(f"rename to {new}\n")
+            if a_mode != b_mode:
+                parts.append(f"old mode {a_mode}\n")
+                parts.append(f"new mode {b_mode}\n")
+            parts.append(
+                f"index 000000000000..000000000000 {b_mode}\n"
+            )
             parts.append(f"--- a/{old}\n")
             parts.append(f"+++ b/{new}\n")
         diff = d.get("diff") or ""
