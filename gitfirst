@@ -19,6 +19,7 @@
 # Usage:
 #   gitfirst drivers/usb/host/xhci.c
 #   gitfirst include/linux/usb.h
+#   gitfirst linux/usb.h
 
 declare usagestr=$(
 cat <<EOF
@@ -27,6 +28,9 @@ $(basename $0) file
 
 Description:
 	Find the git commit that created the file.
+
+	A header path may omit the leading include/
+	directory. linux/foo.h is include/linux/foo.h.
 
 Arguments:
 	file - the file you want to find the first commit for
@@ -45,6 +49,83 @@ usage() {
 	exit 1
 }
 
+# path_in_history
+# @description Report whether any commit touches a path
+#
+# Arguments:
+# @arg $1 string Pathspec, relative to the working directory or absolute
+#
+# Returns:
+# @exitcode 0 A commit touches the path
+# @exitcode 1 No matching commit, or git failed
+#
+path_in_history() {
+	local hit
+
+	hit=$(git log -1 --pretty=format:%H -- "$1" 2>/dev/null) || true
+	[[ -n "$hit" ]]
+}
+
+# resolve_path
+# @description Resolve the path to search
+#
+# A path that already has history is used as given. A header named
+# the way the kernel includes it (linux/foo.h) is resolved to
+# include/linux/foo.h when that file is the one in the tree.
+#
+# Arguments:
+# @arg $1 string Path given on the command line
+#
+# Effects:
+# @stdout Resolved path
+#
+# Returns:
+# @exitcode 0 Always
+#
+resolve_path() {
+	local path="$1"
+	local top candidate
+
+	path="${path#./}"
+
+	if path_in_history "$path"; then
+		printf '%s\n' "$path"
+		return 0
+	fi
+
+	case "$path" in
+	*.h) ;;
+	*)
+		printf '%s\n' "$path"
+		return 0
+		;;
+	esac
+
+	case "$path" in
+	/*|include/*)
+		printf '%s\n' "$path"
+		return 0
+		;;
+	esac
+
+	candidate="include/$path"
+	if path_in_history "$candidate"; then
+		printf '%s\n' "$candidate"
+		return 0
+	fi
+
+	top=$(git rev-parse --show-toplevel 2>/dev/null) || top=""
+	if [[ -n "$top" ]]; then
+		candidate="$top/include/$path"
+		if path_in_history "$candidate"; then
+			printf '%s\n' "$candidate"
+			return 0
+		fi
+	fi
+
+	printf '%s\n' "$path"
+}
+
 # main
 # @description Find the commit that first added a file
 #
@@ -59,8 +140,11 @@ usage() {
 # @exitcode non-zero File not found or git error
 #
 main() {
+	local path
+
 	[[ -z "$1" ]] && usage
-	git log --diff-filter=A -- "$1"
+	path=$(resolve_path "$1")
+	git log --diff-filter=A -- "$path"
 	return $?
 }
 
